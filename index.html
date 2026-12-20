@@ -105,7 +105,7 @@
         }
         .file-select-btn:active { background-color: #d0d7dd; }
         
-        #previewContainer {
+        #previewContainer, #editPreviewContainer {
             display: flex;
             gap: 10px;
             margin-top: 10px;
@@ -117,6 +117,33 @@
             object-fit: cover;
             border-radius: 8px;
             border: 1px solid #ddd;
+        }
+
+        /* 編集モーダル用 画像プレビュー＆削除ボタン */
+        .edit-thumb-wrap {
+            position: relative;
+            width: 80px;
+            height: 80px;
+        }
+        .remove-img-btn {
+            position: absolute;
+            top: -6px;
+            right: -6px;
+            width: 24px;
+            height: 24px;
+            border-radius: 50%;
+            background: #e53935;
+            color: #fff;
+            border: 2px solid #fff;
+            font-size: 14px;
+            font-weight: bold;
+            line-height: 1;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 0;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.2);
         }
 
         /* 投稿一覧の画像表示 */
@@ -220,7 +247,12 @@
             padding: 20px; box-sizing: border-box;
         }
         .modal-overlay.active { display: flex; }
-        .modal-content { width: 100%; max-width: 500px; }
+        .modal-content {
+            width: 100%;
+            max-width: 500px;
+            max-height: 90vh;
+            overflow-y: auto;
+        }
         .modal-content h3 { margin-top: 0; margin-bottom: 20px; color: #2c3e50; text-align: center; }
         .modal-content textarea { height: 150px; }
         .modal-actions { display: flex; justify-content: space-between; gap: 12px; margin-top: 10px; }
@@ -266,7 +298,25 @@
 <div id="editModal" class="modal-overlay">
     <div class="modal-content card-style">
         <h3>内容を編集</h3>
-        <textarea id="editInput"></textarea>
+        <label for="editAuthor" class="required">投稿者</label>
+        <select id="editAuthor">
+            <option value="山本">山本</option>
+            <option value="山田">山田</option>
+            <option value="北島">北島</option>
+            <option value="金丸">金丸</option>
+            <option value="菊本">菊本</option>
+            <option value="向江">向江</option>
+        </select>
+
+        <label for="editInput">メッセージ</label>
+        <textarea id="editInput" placeholder="ここに連絡事項などを入力..."></textarea>
+
+        <div class="image-upload-area">
+            <input type="file" id="editImageInput" accept="image/*" multiple style="display: none;">
+            <label for="editImageInput" class="file-select-btn">📷️ 画像を追加 (合計最大3枚)</label>
+            <div id="editPreviewContainer"></div>
+        </div>
+
         <div class="modal-actions">
             <button id="cancelEditBtn" class="main-btn cancel-btn">キャンセル</button>
             <button id="saveEditBtn" class="main-btn">保存する</button>
@@ -310,6 +360,9 @@
     const previewContainer = document.getElementById("previewContainer");
     const submitBtn = document.getElementById("submitBtn");
     const timeline = document.getElementById("timeline");
+
+    // 編集時に利用するため投稿データを一時保持するマップ
+    const postsDataMap = new Map();
 
     imageInput.addEventListener("change", () => {
         const files = Array.from(imageInput.files);
@@ -414,6 +467,7 @@
 
     onSnapshot(q, (snapshot) => {
         timeline.innerHTML = "";
+        postsDataMap.clear();
         if (snapshot.empty) { timeline.innerHTML = '<div style="text-align:center; color:#ccc; padding:40px;">投稿はまだありません</div>'; return; }
         
         let pinnedHtml = ""; // 固定用
@@ -421,8 +475,12 @@
 
         snapshot.forEach((docSnap) => {
             const data = docSnap.data();
-            const date = data.createdAt.toDate();
-            const timeStr = `${date.getMonth()+1}/${date.getDate()} ${date.getHours().toString().padStart(2,'0')}:${date.getMinutes().toString().padStart(2,'0')}`;
+            postsDataMap.set(docSnap.id, data);
+
+            const isEdited = !!data.updatedAt;
+            const date = (isEdited ? data.updatedAt : data.createdAt).toDate();
+            const formattedDate = `${date.getMonth()+1}/${date.getDate()} ${date.getHours().toString().padStart(2,'0')}:${date.getMinutes().toString().padStart(2,'0')}`;
+            const timeStr = isEdited ? `更新日時 ${formattedDate}` : formattedDate;
             const isMyPost = (data.uid === myUserId);
             const isPinned = data.isPinned === true;
             
@@ -442,7 +500,7 @@
                 actionButtons = `
                     <div class="owner-actions">
                         <button class="action-btn pin-btn" onclick="togglePin('${docSnap.id}', ${isPinned})">${pinBtnText}</button>
-                        <button class="action-btn edit-btn" onclick="openEditModal('${docSnap.id}', '${escapeHtml(data.text).replace(/\n/g, '\\n').replace(/'/g, "\\'")}')">編集</button>
+                        <button class="action-btn edit-btn" onclick="openEditModal('${docSnap.id}')">編集</button>
                         <button class="action-btn delete-btn" onclick="deletePost('${docSnap.id}')">削除</button>
                     </div>
                 `;
@@ -527,27 +585,189 @@
     };
     cleanupOldPosts();
 
+    // --- 編集モーダル関連の処理 ---
     const editModal = document.getElementById("editModal");
+    const editAuthorSelect = document.getElementById("editAuthor");
     const editInput = document.getElementById("editInput");
+    const editImageInput = document.getElementById("editImageInput");
+    const editPreviewContainer = document.getElementById("editPreviewContainer");
     const cancelEditBtn = document.getElementById("cancelEditBtn");
     const saveEditBtn = document.getElementById("saveEditBtn");
-    let currentEditPostId = null;
 
-    window.openEditModal = (id, currentText) => {
-        currentEditPostId = id; editInput.value = currentText; editModal.classList.add('active');
+    let currentEditPostId = null;
+    let editExistingImages = []; // 残す既存画像
+    let editRemovedImages = [];  // 保存時に削除する既存画像
+    let editNewFiles = [];       // 新しく追加する画像ファイル
+
+    const renderEditPreviews = () => {
+        editPreviewContainer.innerHTML = "";
+
+        // 既存画像のプレビュー表示
+        editExistingImages.forEach((imgData, index) => {
+            const src = typeof imgData === 'string' ? imgData : imgData.url;
+            const wrap = document.createElement("div");
+            wrap.className = "edit-thumb-wrap";
+
+            const img = document.createElement("img");
+            img.src = src;
+            img.className = "preview-thumb";
+
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "remove-img-btn";
+            btn.textContent = "×";
+            btn.onclick = () => {
+                const removed = editExistingImages.splice(index, 1)[0];
+                editRemovedImages.push(removed);
+                renderEditPreviews();
+            };
+
+            wrap.appendChild(img);
+            wrap.appendChild(btn);
+            editPreviewContainer.appendChild(wrap);
+        });
+
+        // 新規追加予定画像のプレビュー表示
+        editNewFiles.forEach((item, index) => {
+            const wrap = document.createElement("div");
+            wrap.className = "edit-thumb-wrap";
+
+            const img = document.createElement("img");
+            img.src = item.previewUrl;
+            img.className = "preview-thumb";
+
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "remove-img-btn";
+            btn.textContent = "×";
+            btn.onclick = () => {
+                editNewFiles.splice(index, 1);
+                renderEditPreviews();
+            };
+
+            wrap.appendChild(img);
+            wrap.appendChild(btn);
+            editPreviewContainer.appendChild(wrap);
+        });
     };
-    const closeModal = () => { editModal.classList.remove('active'); currentEditPostId = null; };
+
+    editImageInput.addEventListener("change", async () => {
+        const selectedFiles = Array.from(editImageInput.files);
+        editImageInput.value = "";
+        if (selectedFiles.length === 0) return;
+
+        const totalCount = editExistingImages.length + editNewFiles.length + selectedFiles.length;
+        if (totalCount > 3) {
+            alert("画像は既存の画像と合わせて最大3枚までです。");
+            return;
+        }
+
+        const readAsDataURL = (file) => new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = (e) => resolve(e.target.result);
+            reader.readAsDataURL(file);
+        });
+
+        for (const file of selectedFiles) {
+            const previewUrl = await readAsDataURL(file);
+            editNewFiles.push({ file, previewUrl });
+        }
+        renderEditPreviews();
+    });
+
+    window.openEditModal = (id) => {
+        const data = postsDataMap.get(id);
+        if (!data) return;
+
+        currentEditPostId = id;
+
+        // 現在の投稿者が選択肢にない場合でも選択状態を維持できるようにする
+        const hasAuthorOption = Array.from(editAuthorSelect.options).some(opt => opt.value === data.author);
+        if (!hasAuthorOption && data.author) {
+            const tempOption = document.createElement("option");
+            tempOption.value = data.author;
+            tempOption.textContent = data.author;
+            tempOption.dataset.temp = "true";
+            editAuthorSelect.appendChild(tempOption);
+        }
+        editAuthorSelect.value = data.author || "";
+
+        editInput.value = data.text || "";
+        editExistingImages = Array.isArray(data.images) ? [...data.images] : [];
+        editRemovedImages = [];
+        editNewFiles = [];
+        editImageInput.value = "";
+        renderEditPreviews();
+
+        editModal.classList.add('active');
+    };
+
+    const closeModal = () => {
+        editModal.classList.remove('active');
+        currentEditPostId = null;
+        editExistingImages = [];
+        editRemovedImages = [];
+        editNewFiles = [];
+        editImageInput.value = "";
+        editPreviewContainer.innerHTML = "";
+        // 一時追加した投稿者オプションがあれば削除
+        Array.from(editAuthorSelect.querySelectorAll('option[data-temp="true"]')).forEach(opt => opt.remove());
+    };
+
     cancelEditBtn.addEventListener("click", closeModal);
     editModal.addEventListener("click", (e) => { if (e.target === editModal) closeModal(); });
 
     saveEditBtn.addEventListener("click", async () => {
-        const newText = editInput.value.trim();
-        if (!newText) return alert("内容を入力してください");
         if (!currentEditPostId) return;
-        saveEditBtn.disabled = true; saveEditBtn.textContent = "保存中...";
-        try { await updateDoc(doc(db, "posts", currentEditPostId), { text: newText }); closeModal(); }
-        catch(e) { console.error("Error:", e); alert("編集できませんでした"); }
-        finally { saveEditBtn.disabled = false; saveEditBtn.textContent = "保存する"; }
+
+        const newAuthor = editAuthorSelect.value;
+        const newText = editInput.value.trim();
+        const totalImages = editExistingImages.length + editNewFiles.length;
+
+        if (!newAuthor) return alert("投稿者を選択してください");
+        if (!newText && totalImages === 0) return alert("メッセージまたは画像を入力してください");
+
+        saveEditBtn.disabled = true;
+        saveEditBtn.textContent = "保存中...";
+
+        try {
+            // 新しく追加された画像を圧縮してアップロード
+            const uploadedNewImages = [];
+            for (const item of editNewFiles) {
+                const compressedBlob = await compressImage(item.file);
+                const fileName = `${Date.now()}_${Math.random().toString(36).substring(7)}.jpg`;
+                const storageRef = ref(storage, 'images/' + fileName);
+
+                await uploadBytes(storageRef, compressedBlob);
+                const url = await getDownloadURL(storageRef);
+                uploadedNewImages.push({ url: url, path: 'images/' + fileName });
+            }
+
+            const finalImages = [...editExistingImages, ...uploadedNewImages];
+
+            await updateDoc(doc(db, "posts", currentEditPostId), {
+                author: newAuthor,
+                text: newText,
+                images: finalImages,
+                updatedAt: Timestamp.now()
+            });
+
+            // 削除された既存画像を Storage から削除
+            for (const removedImg of editRemovedImages) {
+                if (removedImg && typeof removedImg === 'object' && removedImg.path) {
+                    const imgRef = ref(storage, removedImg.path);
+                    try { await deleteObject(imgRef); } catch(e) { console.log("画像削除スキップ:", e); }
+                }
+            }
+
+            closeModal();
+        } catch(e) {
+            console.error("Error:", e);
+            alert("編集できませんでした");
+        } finally {
+            saveEditBtn.disabled = false;
+            saveEditBtn.textContent = "保存する";
+        }
     });
 
     function escapeHtml(str) {
